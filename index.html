@@ -67,7 +67,8 @@ footer{font-size:.78rem;color:var(--sub);margin-top:18px}
 </div>
 <div id="fmtbox"><label>출력 형식</label>
 <span class="inline"><input type="radio" name="fmt" id="f-mp3" value="mp3" checked><label for="f-mp3">MP3</label>
-<input type="radio" name="fmt" id="f-wav" value="wav"><label for="f-wav">WAV</label></span></div>
+<input type="radio" name="fmt" id="f-wav" value="wav"><label for="f-wav">WAV</label></span>
+<span class="inline" style="margin-top:8px"><input type="checkbox" id="srt" checked><label for="srt">자막(SRT)도 함께 만들기</label></span></div>
 
 <label for="txt">텍스트</label>
 <textarea id="txt" placeholder="여기에 텍스트를 붙여넣으세요"></textarea>
@@ -111,7 +112,7 @@ for(const [k,n,c] of EXTRA)LANGS[k]={n,c,s:1};
 const BASE=["ko","en","id","zh","ja","es","de","fr"];
 const ORDER=[...BASE,...Object.keys(LANGS).filter(k=>!BASE.includes(k)).sort((a,b)=>KR[a].localeCompare(KR[b],"ko"))];
 const $=id=>document.getElementById(id);
-let url=null,cancel=false,lib=null,lib4=null,superPipe=null;const pipes={},vcache={};
+let srtUrl=null,url=null,cancel=false,lib=null,lib4=null,superPipe=null;const pipes={},vcache={};
 
 try{const k=localStorage.getItem("tts_key");if(k){$("key").value=k;$("remember").checked=true}
 const r=localStorage.getItem("tts_region");if(r)$("region").value=r}catch(e){}
@@ -227,6 +228,18 @@ function wavBlob(chunks,sr){
   return new Blob([h,...chunks],{type:"audio/wav"});
 }
 
+function addCues(cues,raw,start,dur){
+  const sents=raw.split(/(?<=[.!?。！？])\s*|\n+/).map(x=>x.trim()).filter(Boolean);
+  if(!sents.length)return;
+  const w=sents.map(x=>Array.from(x.replace(/\s/g,"")).length||1),tot=w.reduce((a,b)=>a+b,0);
+  let acc=0;
+  sents.forEach((x,i)=>{cues.push({s:start+dur*acc/tot,e:start+dur*(acc+w[i])/tot,t:x});acc+=w[i]});
+}
+function srtTime(sec){
+  const ms=Math.round(sec*1000),p=(n,l=2)=>String(n).padStart(l,"0");
+  return `${p(Math.floor(ms/3600000))}:${p(Math.floor(ms%3600000/60000))}:${p(Math.floor(ms%60000/1000))},${p(ms%1000,3)}`;
+}
+function buildSrt(cues){return cues.map((c,i)=>`${i+1}\n${srtTime(c.s)} --> ${srtTime(c.e)}\n${c.t}\n`).join("\n")}
 async function getSuper(){
   if(superPipe)return superPipe;
   if(!lib4)lib4=await import(TFJS4);
@@ -251,36 +264,38 @@ async function getVoice(v){
 }
 async function runModel(text,L,kind){
   const code=$("lang").value;
-  let chunks,synth;
+  let items,synth;
   $("msg").textContent="모델 준비 중…";
   if(kind==="super"){
-    chunks=split(text,(code==="ko"||code==="ja")?120:300);
+    items=split(text,(code==="ko"||code==="ja")?120:300).map(c=>({raw:c,say:c}));
     const tts=await getSuper(),emb=await getVoice($("voice").value);
     const speed=Math.min(1.5,Math.max(0.7,1+parseFloat($("rate").value)/100));
     synth=c=>tts(`<${code}>${c}</${code}>`,{speaker_embeddings:emb,num_inference_steps:8,speed});
   }else{
-    chunks=split(text,180).map(s=>cleanForMMS(s,L)).filter(s=>s);
+    items=split(text,180).map(c=>({raw:c,say:cleanForMMS(c,L)})).filter(x=>x.say);
     const tts=await getPipe(L);
     synth=c=>tts(c);
   }
-  if(!chunks.length)throw new Error("읽을 수 있는 글자가 없습니다.");
-  let sr=16000,enc=null;const mp3=[],pcm=[];
-  for(let i=0;i<chunks.length;i++){
+  if(!items.length)throw new Error("읽을 수 있는 글자가 없습니다.");
+  let sr=16000,enc=null,t=0;const mp3=[],pcm=[],cues=[];
+  for(let i=0;i<items.length;i++){
     if(cancel)throw new Error("중지됨");
-    $("msg").textContent=`변환 중… ${i+1} / ${chunks.length}`;
-    const out=await synth(chunks[i]);
+    $("msg").textContent=`변환 중… ${i+1} / ${items.length}`;
+    const out=await synth(items[i].say);
     sr=out.sampling_rate;
     const a=toInt16(out.audio),gap=new Int16Array(Math.round(sr*0.25));
+    addCues(cues,items[i].raw,t,a.length/sr);
+    t+=(a.length+gap.length)/sr;
     const parts=[a,gap];
     if(fmt()==="mp3"){
       if(!enc)enc=new lamejs.Mp3Encoder(1,sr,sr>=32000?128:96);
       for(const p of parts)for(let j=0;j<p.length;j+=1152){const b=enc.encodeBuffer(p.subarray(j,j+1152));if(b.length)mp3.push(b)}
     }else pcm.push(...parts);
-    $("pg").style.width=((i+1)/chunks.length*100)+"%";
+    $("pg").style.width=((i+1)/items.length*100)+"%";
     await tick();
   }
-  if(fmt()==="mp3"){const b=enc.flush();if(b.length)mp3.push(b);return new Blob(mp3,{type:"audio/mpeg"})}
-  return wavBlob(pcm,sr);
+  if(fmt()==="mp3"){const b=enc.flush();if(b.length)mp3.push(b);return {blob:new Blob(mp3,{type:"audio/mpeg"}),cues}}
+  return {blob:wavBlob(pcm,sr),cues};
 }
 
 // ---------- Azure ----------
@@ -310,21 +325,25 @@ function wavData(buf){
   return new Uint8Array(buf,44);
 }
 async function runAzure(text,L){
-  const f=fmt(),chunks=split(text,2000),bufs=[];
+  const f=fmt(),chunks=split(text,$("srt").checked?500:2000),bufs=[],cues=[];
+  let t=0;
   for(let i=0;i<chunks.length;i++){
     if(cancel)throw new Error("중지됨");
     $("msg").textContent=`변환 중… ${i+1} / ${chunks.length}`;
-    bufs.push(await azSynth(chunks[i],L,f));
+    const buf=await azSynth(chunks[i],L,f);
+    bufs.push(buf);
+    const dur=f==="mp3"?buf.byteLength*8/96000:wavData(buf).length/2/24000;
+    addCues(cues,chunks[i],t,dur);t+=dur;
     $("pg").style.width=((i+1)/chunks.length*100)+"%";
   }
-  if(f==="mp3")return new Blob(bufs,{type:"audio/mpeg"});
+  if(f==="mp3")return {blob:new Blob(bufs,{type:"audio/mpeg"}),cues};
   const pcms=bufs.map(wavData),len=pcms.reduce((a,b)=>a+b.length,0);
   const h=new ArrayBuffer(44),v=new DataView(h);
   const w=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
   w(0,"RIFF");v.setUint32(4,36+len,true);w(8,"WAVE");w(12,"fmt ");v.setUint32(16,16,true);
   v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,24000,true);v.setUint32(28,48000,true);
   v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,"data");v.setUint32(40,len,true);
-  return new Blob([h,...pcms],{type:"audio/wav"});
+  return {blob:new Blob([h,...pcms],{type:"audio/wav"}),cues};
 }
 
 function fname(text,ext){
@@ -368,11 +387,17 @@ $("go").onclick=async()=>{
   $("go").disabled=true;$("stop").classList.remove("hide");
   try{
     if(engine()==="speak"){await runSpeak(text,L);msg.textContent=cancel?"중지됨":"재생 완료";$("go").disabled=false;$("stop").classList.add("hide");return}
-    const blob=engine()==="azure"?await runAzure(text,L):await runModel(text,L,engine());
+    const res=engine()==="azure"?await runAzure(text,L):await runModel(text,L,engine()),blob=res.blob;
     if(url)URL.revokeObjectURL(url);
+    if(srtUrl)URL.revokeObjectURL(srtUrl);srtUrl=null;
     url=URL.createObjectURL(blob);
     const ext=fmt(),name=fname(text,ext);
-    $("out").innerHTML=`<audio controls src="${url}"></audio><a class="dl" href="${url}" download="${name}">${ext.toUpperCase()} 다운로드 (${(blob.size/1048576).toFixed(1)} MB)</a>`;
+    let srtLink="";
+    if($("srt").checked&&res.cues.length){
+      srtUrl=URL.createObjectURL(new Blob([buildSrt(res.cues)],{type:"application/x-subrip;charset=utf-8"}));
+      srtLink=` <a class="dl" href="${srtUrl}" download="${name.replace(/\.[^.]+$/,".srt")}">SRT 자막 다운로드</a>`;
+    }
+    $("out").innerHTML=`<audio controls src="${url}"></audio><a class="dl" href="${url}" download="${name}">${ext.toUpperCase()} 다운로드 (${(blob.size/1048576).toFixed(1)} MB)</a>${srtLink}`;
     msg.textContent="완료!";
   }catch(e){msg.className="msg err";msg.textContent="실패: "+e.message}
   $("go").disabled=false;$("stop").classList.add("hide");
